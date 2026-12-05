@@ -2,28 +2,34 @@
 
 ## Reporting a problem
 
-Please report security problems privately: open the repository's **Security** tab and choose
-**Report a vulnerability**. Don't open a public issue for them.
+If you think you've found a security problem, please tell us privately rather than opening a public issue: go to
+this repository's **Security** tab and click **Report a vulnerability**.
 
-Most relevant here:
+The things that matter most:
 
-- saved passwords: anything that could let a password leave Credential Manager other than into the Riot Client's
-  own password box (`src/creds.rs`, `src/signin.rs`, `src/form.rs`);
-- the updater: anything that could make the app install a file that isn't a release signed with this project's key
-  (`src/update.rs`, `src/install.rs`, `scripts/release.ps1`);
-- closing processes: anything that could make the app close a program that isn't the Riot Client or a Riot game
-  (`src/procs.rs`, `src/switch.rs`, `src/riot.rs`).
+- **Saved passwords:** anything that could let a saved password end up anywhere other than the Riot Client's own
+  password box.
+- **Updates:** anything that could make AccountSwitcher install a file that isn't a genuine, signed release.
+- **Closing programs:** anything that could make AccountSwitcher close a program that isn't the Riot Client or a
+  Riot game.
 
-## What the app does and doesn't do
+## How AccountSwitcher protects you
 
-- Passwords are stored as Windows Credential Manager generic credentials for the current user, on this PC only.
-  They are cleared from the app's memory after use and never appear in messages, files or logs.
-- Signing in uses UI Automation. The app fills only a password box marked as hidden, never sends keystrokes, and
-  doesn't fill anything while a Riot game is running.
-- Riot Client processes are closed only when they run from the folder in Riot's install records. Games are closed
-  when they run from a folder in Riot's game records, or by the exact file names of Riot's game executables
-  (`VALORANT-Win64-Shipping.exe`, `LeagueClient.exe` and the like), and the app asks first if that is turned on.
-- The update check contacts `api.github.com` for this repository's latest release. A download is accepted only when
-  `SHA256SUMS.txt` carries a valid ECDSA P-256 signature from a key built into the app, and the file's SHA-256
-  matches both that list and GitHub's digest. Every address, including redirects, must be GitHub's.
-- No administrator rights, no service, no driver, no telemetry.
+- **Passwords** are stored in Windows Credential Manager for your Windows account, on your PC only. The app clears
+  them from its memory after use and never shows them in messages, files or logs.
+- **Signing in:** the app fills in the Riot Client's sign-in screen through Windows UI Automation (the interface
+  screen readers use). It only types into a password box that hides what's typed, never sends keystrokes, and doesn't
+  fill anything in while a Riot game is running.
+- **Closing programs:** the app only closes the Riot Client from the folder Riot's install records name, and Riot
+  games from Riot's game folders or by the exact names of Riot's game programs. If **Ask before closing a game** is on,
+  it asks first.
+- **Updates:** the app only downloads from this repository's releases on GitHub, and only installs a file whose
+  checksum list carries a valid digital signature from the key built into the app and whose checksum matches.
+- It needs no administrator rights and installs no service or driver. It collects nothing about you.
+
+## For reviewers
+
+Relevant code: passwords in `src/creds.rs`, `src/signin.rs` and `src/form.rs`; updates in `src/update.rs`,
+`src/install.rs` and `scripts/release.ps1`; closing programs in `src/procs.rs`, `src/switch.rs` and `src/riot.rs`.
+The update signature is ECDSA P-256 over `SHA256SUMS.txt`; the file's SHA-256 must match that list and GitHub's
+digest, and every address, including redirects, must be GitHub's.

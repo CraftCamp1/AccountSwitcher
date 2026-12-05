@@ -29,9 +29,10 @@ use crate::{json, profile};
 
 pub const REPOSITORY: &str = "ahizechi/AccountSwitcher";
 /// Public keys allowed to sign releases: BCRYPT_ECCPUBLIC_BLOBs (P-256), base64. The private key
-/// stays on the maintainer's PC.
+/// stays on the maintainer's PC (scripts/new-release-key.ps1). 0.1.0 trusted an earlier key; 0.1.1
+/// is the last release signed with it.
 const RELEASE_KEYS: &[&str] =
-    &["RUNTMSAAAADb4pXPCdLVNPJya8oCYShPAYDGQuaQE6fFpI1n+DTO0j8f9wrhNYOTd/KFefTtc/0naYsoRlpV86DUV/W6+H+T"];
+    &["RUNTMSAAAAB5gEHjc8TXM9Nil1+vIRu6Ss7GPkI7qhIdD0dcooGG5G8Vflo5xZtEd3dIzdiIEHtllDJ2eK/YeAoqGcYjmrGl"];
 const MAX_EXE: u64 = 32 * 1024 * 1024;
 const MAX_SUMS: u64 = 64 * 1024;
 const MAX_SIGNATURE: u64 = 1024;

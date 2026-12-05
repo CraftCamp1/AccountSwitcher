@@ -2,19 +2,22 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -NotesFile notes.md [-DryRun]
 #
 # The version is Cargo.toml's. The script runs the tests, builds the release, writes
-# SHA256SUMS.txt, signs it with the release key and checks the signature against the key built
-# into the app. Then it tags the commit and publishes AccountSwitcher-<version>.exe,
+# SHA256SUMS.txt, signs it with the release key and checks that copies of the previous release
+# accept the signature (the keys in that tag's src\update.rs). When this version trusts a different
+# key, sign it with the old one (-KeyFile): it hands over, and the next release uses the new key.
+# Then it tags the commit and publishes AccountSwitcher-<version>.exe,
 # SHA256SUMS.txt and SHA256SUMS.txt.sig as a GitHub release, and finally reads the release back
 # the way the app does, without signing in. -DryRun stops before tagging: everything is left in
 # dist\ and nothing is published.
 #
-# The release key is ECDSA P-256. Its private half stays on this PC, encrypted with a password:
+# The release key is ECDSA P-256 (scripts\new-release-key.ps1). Its private half stays on this PC,
+# encrypted with a password:
 #   "WBK1" | salt (16) | IV (16) | HMAC-SHA256 (32) | AES-256-CBC ciphertext
 # with both keys derived from the password by PBKDF2-SHA256 (600,000 rounds). The password is read
 # from `<key>.dpapi` (saved for this Windows account) when present, or asked for.
 param(
     [string]$NotesFile,
-    [string]$KeyFile = (Join-Path $env:USERPROFILE '.wirelessbattery\release-key.wbk'),
+    [string]$KeyFile = (Join-Path $env:USERPROFILE '.accountswitcher\release-key.wbk'),
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -74,7 +77,10 @@ $exeName = "AccountSwitcher-$version.exe"
 if (-not (Test-Path -LiteralPath $KeyFile)) { throw "No release key at $KeyFile." }
 if (-not $DryRun -and -not $NotesFile) { throw 'Give the release notes with -NotesFile.' }
 if ($NotesFile -and -not (Test-Path -LiteralPath $NotesFile)) { throw "Notes file not found: $NotesFile" }
-$keys = [regex]::Matches((Get-Content -Raw src\update.rs), '"(RUNTMSAA[A-Za-z0-9+/=]{80,})"') | ForEach-Object { $_.Groups[1].Value }
+function Get-ReleaseKeys([string]$Source) {
+    [regex]::Matches($Source, '"(RUNTMSAA[A-Za-z0-9+/=]{80,})"') | ForEach-Object { $_.Groups[1].Value }
+}
+$keys = Get-ReleaseKeys (Get-Content -Raw src\update.rs)
 if (-not $keys) { throw 'No release key found in src\update.rs.' }
 
 Step "Checking that $tag can be released"
@@ -84,6 +90,15 @@ if (-not $DryRun) {
     Invoke-Git fetch -q origin --tags
     if ((Invoke-Git rev-parse HEAD) -ne (Invoke-Git rev-parse origin/main)) { throw 'Local main differs from GitHub main: push or pull first.' }
     if (Invoke-Git tag --list $tag) { throw "Tag $tag already exists." }
+}
+# The keys installed copies trust now: those of the latest release tag (this version's if none yet).
+$previousTag = $null
+try { $previousTag = & git.exe -C $root describe --tags --abbrev=0 --match 'v*' 2>$null } catch { }
+if ($previousTag) {
+    $previousKeys = Get-ReleaseKeys ((Invoke-Git show "$($previousTag):src/update.rs") -join "`n")
+    if (-not $previousKeys) { throw "No release key found in $previousTag's src\update.rs." }
+} else {
+    $previousTag = 'this version'; $previousKeys = $keys
 }
 $password = Get-KeyPassword
 $private = Unprotect-ReleaseKey ([IO.File]::ReadAllBytes($KeyFile)) $password
@@ -119,13 +134,17 @@ $ecdsa = New-Object Security.Cryptography.ECDsaCng($key)
 $ecdsa.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
 $signature = $ecdsa.SignData($sums)  # IEEE P1363 (r || s), what BCryptVerifySignature takes
 $ecdsa.Dispose(); $key.Dispose()
-if (-not ($keys | Where-Object { Test-Signature $sums $signature $_ })) {
-    throw 'The signature does not match the key built into the app. Nothing was published.'
+if (-not ($previousKeys | Where-Object { Test-Signature $sums $signature $_ })) {
+    throw "Copies of $previousTag would refuse this signature: sign with a key they trust (-KeyFile). Nothing was published."
 }
+$handover = -not ($keys | Where-Object { Test-Signature $sums $signature $_ })
 $sigPath = Join-Path $dist 'SHA256SUMS.txt.sig'
 [IO.File]::WriteAllText($sigPath, [Convert]::ToBase64String($signature) + "`n", (New-Object Text.UTF8Encoding($false)))
 Write-Host "  $hash  $exeName"
-Write-Host '  signature verified against the key in src\update.rs'
+Write-Host "  signature accepted by the keys $previousTag trusts"
+if ($handover) {
+    Write-Host '  this version trusts a different key: sign the next release with that key' -ForegroundColor Yellow
+}
 
 if ($DryRun) {
     Write-Host ''

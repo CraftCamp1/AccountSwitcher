@@ -6,6 +6,19 @@ All notable changes to AccountSwitcher are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+
+- The app now starts on PCs without the Microsoft Visual C++ Redistributable.
+
+### Security
+
+- The app no longer loads DLLs from the folder it was downloaded to, only from Windows' own folder.
+- Messages other programs send to the app's window can no longer make it read or free memory.
+- Updates are now signed with a key used only for AccountSwitcher. This release is the last one signed with the
+  previous key, so a copy still on 0.1.0 after the next release comes out needs that release downloaded by hand.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
@@ -17,5 +30,6 @@ All notable changes to AccountSwitcher are listed here. The format follows
 - Settings: theme, accent colour, showing usernames, asking before closing a game, and starting with Windows.
 - The app installs itself for the current user and updates from signed GitHub releases when you choose to.
 
-[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ahizechi/AccountSwitcher/releases/tag/v0.1.0

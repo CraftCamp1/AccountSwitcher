@@ -934,31 +934,59 @@ fn installed(h: &mut Harness, key: &Key) -> PathBuf {
     exe
 }
 
+/// The copy running from `exe` other than `pid`, once there is one.
+fn restarted(h: &mut Harness, exe: &Path, pid: u32) -> Option<u32> {
+    let mut found = None;
+    wait(20, || {
+        found = h.copy_running_from(exe).filter(|p| *p != pid);
+        found.is_some()
+    });
+    found
+}
+
 #[test]
-fn installs_a_signed_update_and_restarts_into_it() {
+fn updates_itself_in_the_background_soon_after_a_release() {
     let mut h = Harness::new("update");
     let key = Key::new();
     let exe = installed(&mut h, &key);
+    let child = h.spawn(&exe, &[]);
+    let pid = child.pid;
+    h.app = Some(child);
+    assert!(wait(20, || h.window(pid, "AccountSwitcherPanel").is_some()));
+    // Nothing released yet; then a release appears while the app runs, with nobody touching it.
+    std::thread::sleep(Duration::from_secs(2));
     let new = next(Version::current());
     let build = build_as(new);
     publish(&h.root.join("feed"), new, &build, &key);
-    let child = h.spawn(&exe, &["--settings"]);
+    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "the old copy didn't make way");
+    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
+    assert_eq!(update::file_version(&exe), Some(new));
+    assert_eq!(std::fs::read(&exe).unwrap(), build);
+    let panel = h.window(restarted, "AccountSwitcherPanel").expect("the updated copy's panel");
+    assert!(!unsafe { IsWindowVisible(panel) }.as_bool(), "a background update opened the panel");
+    assert!(wait(10, || !exe.with_extension("exe.old").exists()), "the replaced copy was left behind");
+    assert!(h.quit_copy(restarted));
+}
+
+#[test]
+fn waits_until_the_panel_is_closed_to_restart_into_an_update() {
+    let mut h = Harness::new("updatewait");
+    let key = Key::new();
+    let exe = installed(&mut h, &key);
+    let new = next(Version::current());
+    publish(&h.root.join("feed"), new, &build_as(new), &key);
+    let child = h.spawn(&exe, &["--open"]);
     let pid = child.pid;
     h.app = Some(child);
     assert!(wait(20, || h.panel_open()));
-    let offer = format!("Update to version {new}");
-    assert!(wait(20, || h.has(&offer)), "no update offered: {:?}", h.names());
-    h.press(&offer);
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "the old copy didn't quit: {:?}", h.status());
-    let mut restarted = None;
-    assert!(wait(20, || {
-        restarted = h.copy_running_from(&exe).filter(|p| *p != pid);
-        restarted.is_some()
-    }));
-    assert_eq!(update::file_version(&exe), Some(new));
-    assert_eq!(std::fs::read(&exe).unwrap(), build);
-    assert!(wait(10, || !exe.with_extension("exe.old").exists()), "the replaced copy was left behind");
-    assert!(h.quit_copy(restarted.unwrap()));
+    // The new version is put in place, but the copy in use keeps running.
+    assert!(wait(20, || update::file_version(&exe) == Some(new)), "the update wasn't installed");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "it restarted while the panel was open");
+    h.key(0x1B); // Escape closes the panel
+    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(20)), "it didn't restart once the panel closed");
+    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
+    assert!(h.quit_copy(restarted));
 }
 
 #[test]
@@ -972,9 +1000,12 @@ fn refuses_an_update_signed_by_another_key() {
     let child = h.spawn(&exe, &["--settings"]);
     h.app = Some(child);
     assert!(wait(20, || h.panel_open()));
-    let offer = format!("Update to version {new}");
-    assert!(wait(20, || h.has(&offer)));
-    h.press(&offer);
+    // The background check refuses it quietly; asking shows why.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(std::fs::read(&exe).unwrap(), before, "the installed copy changed");
+    let check = format!("Version {}. Check for updates", Version::current());
+    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
+    h.press(&check);
     assert!(wait(20, || h.status().contains("couldn't be verified")), "status: {:?}", h.status());
     assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app quit");
     assert_eq!(std::fs::read(&exe).unwrap(), before, "the installed copy changed");

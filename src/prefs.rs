@@ -25,10 +25,6 @@ pub const APPEARANCE: &str = "Appearance";
 pub const ACCENT: &str = "Accent";
 /// Set once the tray icon has been moved out of the overflow area (first run only).
 pub const TRAY_PROMOTED: &str = "TrayPromoted";
-/// Unix time of the last update check.
-pub const UPDATE_CHECKED: &str = "UpdateChecked";
-/// The newest version the tray has announced, so each is announced once.
-pub const UPDATE_OFFERED: &str = "UpdateOffered";
 
 fn open(path: &str) -> Option<HKEY> {
     let mut key = HKEY::default();

@@ -158,12 +158,8 @@ pub fn run(dir: &str) {
     shots.push(("16-edit-remove-hover-150pct", u, dark, 1.5));
     let mut u = sample();
     u.view = View::Settings;
-    u.updates = Updates::Available("0.2.0".into());
-    shots.push(("17-settings-update", u, dark, 1.0));
-    let mut u = sample();
-    u.view = View::Settings;
-    u.updates = Updates::Installing;
-    shots.push(("18-settings-updating", u, light, 1.0));
+    u.updates = Updates::Checking;
+    shots.push(("17-settings-checking", u, light, 1.0));
 
     for (name, mut ui, t, scale) in shots {
         let path = dir.join(format!("{name}.png"));

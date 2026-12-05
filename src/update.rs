@@ -1,17 +1,18 @@
 //! Updates from this app's GitHub releases.
 //!
-//! Once a day the installed copy asks GitHub for the latest release. A newer one is offered in
-//! Settings and installed only when the user asks: the new executable is downloaded, checked
-//! against `SHA256SUMS.txt` (which must carry a valid signature from the release key built in
-//! here) and against the size and digest GitHub reports, checked for the expected version, then
-//! swapped in beside the running copy, which restarts into it.
+//! Every half hour the installed copy asks github.com which release is the latest (where the
+//! "latest release" page redirects to, which costs nothing against the API's limits). Only when
+//! that is newer does it read the release from the API, download the executable, check it against
+//! `SHA256SUMS.txt` (which must carry a valid signature from the release key built in here) and
+//! against the size and digest GitHub reports, check its version, and swap it in beside the
+//! running copy, which restarts into it once nobody is using it.
 //!
-//! Only `api.github.com` and GitHub's download hosts are contacted, over HTTPS, with every
-//! redirect followed by hand and checked against that list. Nothing about the user is sent.
+//! Only `api.github.com`, `github.com` and GitHub's download hosts are contacted, over HTTPS, with
+//! every redirect followed by hand and checked against that list. Nothing about the user is sent.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
@@ -36,8 +37,8 @@ const RELEASE_KEYS: &[&str] =
 const MAX_EXE: u64 = 32 * 1024 * 1024;
 const MAX_SUMS: u64 = 64 * 1024;
 const MAX_SIGNATURE: u64 = 1024;
-/// How often the installed copy checks.
-pub const CHECK_EVERY: u64 = 24 * 60 * 60;
+/// How often the installed copy asks which release is the latest.
+pub const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u16, pub u16, pub u16);
@@ -244,15 +245,6 @@ fn trusted_keys() -> Vec<String> {
     keys
 }
 
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// A check is due a day after the last one, or at once if the clock went back.
-pub fn due(last: u64, now: u64) -> bool {
-    last == 0 || now < last || now - last >= CHECK_EVERY
-}
-
 // ---- HTTPS -----------------------------------------------------------------------------------
 
 /// Hosts a request may go to. A URL must start with one of these exactly.
@@ -305,11 +297,13 @@ fn header(req: &Handle, kind: u32) -> Option<String> {
 enum Got {
     Body(Vec<u8>),
     Status(u32),
+    /// Where a redirect points (only when asked not to follow it).
+    Redirect(String),
 }
 
 /// GET `url` and up to `limit` bytes of its body, following up to five redirects, each one
 /// checked against the allowed hosts.
-fn https_get(url: &str, limit: u64, accept_json: bool) -> Result<Got, String> {
+fn https_get(url: &str, limit: u64, accept_json: bool, follow: bool) -> Result<Got, String> {
     let offline = || "Couldn't reach GitHub. Check your internet connection and try again.".to_string();
     let deadline = Instant::now() + Duration::from_secs(60);
     let agent = HSTRING::from(format!("AccountSwitcher/{}", Version::current()));
@@ -369,6 +363,9 @@ fn https_get(url: &str, limit: u64, accept_json: bool) -> Result<Got, String> {
         match status {
             301 | 302 | 303 | 307 | 308 => {
                 url = header(&req, WINHTTP_QUERY_LOCATION).ok_or_else(offline)?;
+                if !follow {
+                    return Ok(Got::Redirect(url));
+                }
                 continue;
             }
             200 => {}
@@ -398,6 +395,12 @@ fn https_get(url: &str, limit: u64, accept_json: bool) -> Result<Got, String> {
 /// A test feed stands in for GitHub: `latest.json` for the release description and the files
 /// themselves, by name.
 fn feed_get(feed: &Path, url: &str, limit: u64) -> Result<Got, String> {
+    if url == format!("https://github.com/{REPOSITORY}/releases/latest") {
+        let Ok(text) = std::fs::read_to_string(feed.join("latest.json")) else { return Ok(Got::Status(404)) };
+        let tag = json::parse(&text).and_then(|r| r.get("tag_name")?.str().map(str::to_string));
+        let tag = tag.ok_or("The test feed's latest.json has no tag_name.")?;
+        return Ok(Got::Redirect(format!("https://github.com/{REPOSITORY}/releases/tag/{tag}")));
+    }
     let name = if url == format!("https://api.github.com/repos/{REPOSITORY}/releases/latest") {
         "latest.json".to_string()
     } else {
@@ -415,19 +418,50 @@ fn feed_get(feed: &Path, url: &str, limit: u64) -> Result<Got, String> {
 fn get(url: &str, limit: u64, accept_json: bool) -> Result<Got, String> {
     match profile::update_feed() {
         Some(feed) => feed_get(&feed, url, limit),
-        None => https_get(url, limit, accept_json),
+        None => https_get(url, limit, accept_json, true),
+    }
+}
+
+/// The latest release's version, from where GitHub's "latest release" page redirects. This asks
+/// github.com, not the API, whose limit for anonymous callers (60 requests an hour per internet
+/// address, even for unchanged answers) regular checks from several PCs on one connection would use up.
+/// None when there is no release yet.
+pub fn latest_version() -> Result<Option<Version>, String> {
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest");
+    let got = match profile::update_feed() {
+        Some(feed) => feed_get(&feed, &url, 0)?,
+        None => https_get(&url, 0, false, false)?,
+    };
+    match got {
+        Got::Redirect(to) => {
+            let tag = to.strip_prefix(&format!("https://github.com/{REPOSITORY}/releases/tag/"));
+            Ok(tag.and_then(Version::parse))
+        }
+        Got::Status(404) => Ok(None),
+        _ => Err("GitHub couldn't say whether there's an update. Try again later.".into()),
+    }
+}
+
+/// A release newer than `after`, ready to download: None when there isn't one. Reads the API only
+/// when github.com says there is something newer.
+pub fn newer_than(after: Version) -> Result<Option<Release>, String> {
+    match latest_version()? {
+        Some(v) if v > after => check(after),
+        _ => Ok(None),
     }
 }
 
 /// Asks GitHub for the latest release. Ok(None) when there is nothing newer to install.
-pub fn check() -> Result<Option<Release>, String> {
+pub fn check(after: Version) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
     match get(&url, 1024 * 1024, true)? {
         Got::Status(404) => Ok(None),
         Got::Status(403 | 429) => Err("GitHub is limiting update checks just now. Try again later.".into()),
-        Got::Status(_) => Err("GitHub couldn't say whether there's an update. Try again later.".into()),
+        Got::Status(_) | Got::Redirect(_) => {
+            Err("GitHub couldn't say whether there's an update. Try again later.".into())
+        }
         Got::Body(b) => {
-            let text = String::from_utf8(b).map_err(|_| Malformed).and_then(|t| parse_release(&t, Version::current()));
+            let text = String::from_utf8(b).map_err(|_| Malformed).and_then(|t| parse_release(&t, after));
             text.map_err(|_| "GitHub's update information couldn't be read. Try again later.".into())
         }
     }
@@ -437,7 +471,7 @@ fn fetch(asset: &Asset) -> Result<Vec<u8>, String> {
     match get(&asset.url, asset.size, false)? {
         Got::Body(b) if b.len() as u64 == asset.size => Ok(b),
         Got::Body(_) => Err("The update download was incomplete. Try again.".into()),
-        Got::Status(_) => Err("GitHub couldn't provide the update. Try again later.".into()),
+        Got::Status(_) | Got::Redirect(_) => Err("GitHub couldn't provide the update. Try again later.".into()),
     }
 }
 

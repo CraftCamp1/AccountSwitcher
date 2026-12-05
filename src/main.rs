@@ -64,8 +64,10 @@ const WM_QUIT_APP: u32 = WM_APP + 7;
 
 const MAIN_CLASS: PCWSTR = w!("AccountSwitcherTray");
 const PANEL_CLASS: PCWSTR = w!("AccountSwitcherPanel");
-/// Checks for an update when due (main window timer).
+/// Looks for a new release (main window timer).
 const T_UPDATE: usize = 5;
+/// An update is in place: restarts into it once nobody is using the app (main window timer).
+const T_RESTART: usize = 6;
 
 /// Result of a switch, sent from the worker thread to the window.
 struct Switched {
@@ -73,16 +75,11 @@ struct Switched {
     result: Result<(), String>,
 }
 
-/// Result of an update check or install, sent from its worker thread.
-enum UpdateDone {
-    Checked { manual: bool, result: Box<Result<Option<update::Release>, String>> },
-    Installed(Result<PathBuf, String>),
-}
-
 /// What a worker thread finished.
 enum Done {
     Switched(Switched),
-    Update(UpdateDone),
+    /// An update check: the version now in place on disk, if it installed one.
+    Update(Result<Option<update::Version>, String>),
 }
 
 /// Results from worker threads, waiting for the main window. The window message only says to look
@@ -200,8 +197,12 @@ pub struct App {
     field_colours: theme::FieldColours,
     /// A failed switch, shown when the panel next opens.
     pending_error: Option<String>,
-    /// The newer release Settings offers.
-    release: Option<update::Release>,
+    /// An update check or install is running on its worker thread.
+    updating: bool,
+    /// The user asked for the running check (Settings shows how it went).
+    update_asked: bool,
+    /// The version swapped in on disk, waiting to restart into.
+    updated_to: Option<update::Version>,
     // The window's own motion (flyout.rs).
     /// Where the window is heading: the content's full size beside the tray icon.
     target: RECT,
@@ -315,89 +316,107 @@ fn updates_offered() -> bool {
     install::enabled() && install::is_installed()
 }
 
-fn start_check(app: &mut App, manual: bool) {
-    if matches!(app.ui.updates, Updates::Off | Updates::Checking | Updates::Installing) {
+/// How often the installed copy looks for a new release, and how soon it restarts into one once
+/// nobody is using it (milliseconds). Test profiles check every second.
+fn check_every() -> u32 {
+    if profile::name().is_some() {
+        1000
+    } else {
+        update::CHECK_EVERY.as_millis() as u32
+    }
+}
+const RESTART_POLL: u32 = 2000;
+
+/// Looks for a newer release and, when there is one, downloads, verifies and swaps it in, all on
+/// a worker thread. `asked`: the user clicked the version in Settings, which shows how it went.
+fn start_update(app: &mut App, asked: bool) {
+    if app.ui.updates == Updates::Off {
         return;
     }
-    if manual {
+    if asked {
+        app.update_asked = true;
         app.ui.updates = Updates::Checking;
         app.ui.error = None;
+        flyout::refresh(app);
     }
-    let main = app.main.0 as usize;
-    std::thread::spawn(move || {
-        deliver(main, Done::Update(UpdateDone::Checked { manual, result: Box::new(update::check()) }))
-    });
-    flyout::refresh(app);
-}
-
-fn start_install(app: &mut App) {
-    let (Some(release), Some(exe)) = (app.release.clone(), install::exe()) else { return };
-    if app.ui.updates == Updates::Installing {
+    let Some(exe) = install::exe() else { return };
+    if app.updating {
         return;
     }
-    app.ui.updates = Updates::Installing;
-    app.ui.error = None;
+    app.updating = true;
+    let after = app.updated_to.unwrap_or_else(update::Version::current);
     let main = app.main.0 as usize;
     std::thread::spawn(move || {
-        let result =
-            update::download(&release).and_then(|bytes| update::replace(&exe, &bytes, release.version)).map(|()| exe);
-        deliver(main, Done::Update(UpdateDone::Installed(result)));
+        let result = update::newer_than(after).and_then(|found| match found {
+            None => Ok(None),
+            Some(release) => update::download(&release)
+                .and_then(|bytes| update::replace(&exe, &bytes, release.version))
+                .map(|()| Some(release.version)),
+        });
+        deliver(main, Done::Update(result));
     });
-    flyout::refresh(app);
 }
 
-fn on_update(app: &mut App, done: UpdateDone) {
-    match done {
-        UpdateDone::Checked { manual, result } => {
-            prefs::set_dword(prefs::UPDATE_CHECKED, update::now() as u32);
-            match *result {
-                Ok(Some(r)) => {
-                    let v = r.version.to_string();
-                    app.ui.updates = Updates::Available(v.clone());
-                    if !manual && prefs::get_string(prefs::UPDATE_OFFERED).as_deref() != Some(v.as_str()) {
-                        prefs::set_string(prefs::UPDATE_OFFERED, &v);
-                        let text = "Open AccountSwitcher's Settings to install it.";
-                        tray::balloon(app, &format!("AccountSwitcher {v} is available"), text, false);
-                    }
-                    app.release = Some(r);
-                }
-                Ok(None) => {
-                    app.release = None;
-                    app.ui.updates = if manual { Updates::UpToDate } else { Updates::Idle };
-                }
-                Err(e) => {
-                    if manual {
-                        app.ui.updates = match &app.release {
-                            Some(r) => Updates::Available(r.version.to_string()),
-                            None => Updates::Idle,
-                        };
-                        if flyout::open(app) && app.ui.view == View::Settings {
-                            app.ui.error = Some(e);
-                        }
-                    }
-                }
+fn on_update(app: &mut App, result: Result<Option<update::Version>, String>) {
+    app.updating = false;
+    let asked = std::mem::take(&mut app.update_asked);
+    match result {
+        Ok(found) => {
+            if found.is_some() {
+                app.updated_to = found;
+            }
+            if app.updated_to.is_some() {
+                // Asked for: restart now, back into Settings' panel. Otherwise once nobody is using it.
+                return if asked { restart(app, true) } else { restart_when_idle(app) };
+            }
+            if asked {
+                app.ui.updates = Updates::UpToDate;
             }
         }
-        UpdateDone::Installed(Ok(exe)) => {
-            let me = unsafe { GetCurrentProcessId() }.to_string();
-            match std::process::Command::new(&exe).args(["--updated", &me, "--open"]).spawn() {
-                Ok(_) => return quit(app),
-                Err(_) => {
-                    app.ui.updates = Updates::Idle;
-                    app.release = None;
-                    app.ui.error = Some("AccountSwitcher was updated. Quit and start it again to finish.".into());
+        // A failed background check (offline, GitHub busy) is simply tried again next time.
+        Err(e) => {
+            if asked {
+                app.ui.updates = Updates::Idle;
+                if flyout::open(app) && app.ui.view == View::Settings {
+                    app.ui.error = Some(e);
                 }
             }
-        }
-        UpdateDone::Installed(Err(e)) => {
-            app.ui.updates = match &app.release {
-                Some(r) => Updates::Available(r.version.to_string()),
-                None => Updates::Idle,
-            };
-            app.ui.error = Some(e);
         }
     }
     flyout::refresh(app);
+}
+
+/// Nobody is using the app: the panel is closed, no switch is running and no account form is
+/// half filled in (its text survives the panel closing).
+fn idle(app: &App) -> bool {
+    matches!(app.win, Win::Hidden { .. }) && app.ui.busy.is_none() && !matches!(app.ui.view, View::Form(_))
+}
+
+fn restart_when_idle(app: &mut App) {
+    if idle(app) {
+        restart(app, false);
+    } else {
+        unsafe { SetTimer(Some(app.main), T_RESTART, RESTART_POLL, None) };
+    }
+}
+
+/// Starts the updated copy (showing its panel when `open`) and quits this one.
+fn restart(app: &mut App, open: bool) {
+    let Some(exe) = install::exe() else { return };
+    let me = unsafe { GetCurrentProcessId() }.to_string();
+    let mut args = vec!["--updated", me.as_str()];
+    if open {
+        args.push("--open");
+    }
+    match std::process::Command::new(&exe).args(&args).spawn() {
+        Ok(_) => quit(app),
+        Err(_) => {
+            app.updated_to = None;
+            app.ui.updates = Updates::Idle;
+            app.ui.error = Some("AccountSwitcher was updated. Quit and start it again to finish.".into());
+            flyout::refresh(app);
+        }
+    }
 }
 
 fn act(app: &mut App, a: Act) {
@@ -495,8 +514,7 @@ fn act(app: &mut App, a: Act) {
             app.ui.focus = Some(a);
             form::sync_focus(app);
         }
-        Act::CheckUpdates => start_check(app, true),
-        Act::Update => start_install(app),
+        Act::CheckUpdates => start_update(app, true),
     }
 }
 
@@ -553,10 +571,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let _ = KillTimer(Some(hwnd), tray::T_PROMOTE);
                 }
                 if wparam.0 == T_UPDATE {
-                    SetTimer(Some(hwnd), T_UPDATE, 60 * 60 * 1000, None);
-                    let last = prefs::get_dword(prefs::UPDATE_CHECKED).unwrap_or(0) as u64;
-                    if update::due(last, update::now()) {
-                        with(|a| start_check(a, false));
+                    SetTimer(Some(hwnd), T_UPDATE, check_every(), None);
+                    with(|a| start_update(a, false));
+                }
+                if wparam.0 == T_RESTART {
+                    let waiting = with(|a| {
+                        if a.updated_to.is_some() && idle(a) {
+                            restart(a, false);
+                        }
+                        a.updated_to.is_some()
+                    });
+                    if waiting != Some(true) {
+                        let _ = KillTimer(Some(hwnd), T_RESTART);
                     }
                 }
                 LRESULT(0)
@@ -1055,7 +1081,9 @@ fn main() {
             fields,
             field_font: None,
             pending_error: None,
-            release: None,
+            updating: false,
+            update_asked: false,
+            updated_to: None,
             target: RECT::default(),
             target_scale: 1.0,
             grow_up: true,

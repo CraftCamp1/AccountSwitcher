@@ -60,10 +60,8 @@ pub enum Act {
     Remove,
     /// The text box at this index of the form (nickname, username, password).
     Field(usize),
-    /// The version in Settings' footer: checks for an update.
+    /// The version in Settings' footer: checks for an update now (and installs it).
     CheckUpdates,
-    /// Installs the update Settings offers.
-    Update,
 }
 
 impl Act {
@@ -88,7 +86,6 @@ impl Act {
             Act::Remove => 9,
             Act::Settings => 10,
             Act::CheckUpdates => 12,
-            Act::Update => 13,
         }
     }
 }
@@ -166,9 +163,6 @@ pub enum Updates {
     Idle,
     Checking,
     UpToDate,
-    /// A newer version, ready to install.
-    Available(String),
-    Installing,
 }
 
 /// The panel's colour scheme: follow Windows, or always light or dark.
@@ -1003,8 +997,8 @@ impl Cv<'_, '_> {
         }
     }
 
-    /// The Settings foot: the version (which checks for updates when clicked, in the installed
-    /// copy), "Update to ..." when there is one, and Quit. Returns its height.
+    /// The Settings foot: the version (which checks for an update when clicked, in the installed
+    /// copy) and Quit. Returns its height.
     fn settings_footer(&mut self, y: f32, updates: &Updates) -> f32 {
         let t = *self.t;
         let h = self.footer_band(y);
@@ -1012,20 +1006,13 @@ impl Cv<'_, '_> {
         let label = match updates {
             Updates::Checking => "Checking\u{2026}".to_string(),
             Updates::UpToDate => "Up to date".to_string(),
-            Updates::Installing => "Updating\u{2026}".to_string(),
             _ => format!("Version {version}"),
         };
         let w = self.button_width("Quit", Btn::Quiet, true);
         let quit = FOOT_RIGHT - w;
-        let mut end = quit;
-        if let Updates::Available(new) = updates {
-            let text = format!("Update to {new}");
-            let uw = self.button_width(&text, Btn::Primary, false);
-            end = quit - 6.0 - uw;
-            self.button(end, y, &text, format!("Update to version {new}"), Act::Update, Btn::Primary, None);
-        }
+        let end = quit;
         match updates {
-            Updates::Idle | Updates::UpToDate | Updates::Available(_) => {
+            Updates::Idle | Updates::UpToDate => {
                 let spoken = if matches!(updates, Updates::UpToDate) {
                     format!("Version {version}, up to date. Check for updates")
                 } else {

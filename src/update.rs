@@ -1,11 +1,14 @@
 //! Updates from this app's GitHub releases.
 //!
-//! Every half hour the installed copy asks github.com which release is the latest (where the
+//! Every 10 minutes the installed copy asks github.com which release is the latest (where the
 //! "latest release" page redirects to, which costs nothing against the API's limits). Only when
-//! that is newer does it read the release from the API, download the executable, check it against
-//! `SHA256SUMS.txt` (which must carry a valid signature from the release key built in here) and
-//! against the size and digest GitHub reports, check its version, and swap it in beside the
-//! running copy, which restarts into it once nobody is using it.
+//! that is newer does it read the release from the API and its `SHA256SUMS.txt`, which must carry a
+//! valid signature from the release key built in here. The list may name a minimum version
+//! (`signed_minimum`); only a copy older than that installs the release by itself. Clicking the
+//! version in Settings installs any newer release. Installing means downloading the executable,
+//! checking it against the signed list and the size and digest GitHub reports, checking its
+//! version, and swapping it in beside the running copy, which restarts into it once nobody is
+//! using it.
 //!
 //! Only `api.github.com`, `github.com` and GitHub's download hosts are contacted, over HTTPS, with
 //! every redirect followed by hand and checked against that list. Nothing about the user is sent.
@@ -37,8 +40,13 @@ const RELEASE_KEYS: &[&str] =
 const MAX_EXE: u64 = 32 * 1024 * 1024;
 const MAX_SUMS: u64 = 64 * 1024;
 const MAX_SIGNATURE: u64 = 1024;
-/// How often the installed copy asks which release is the latest.
-pub const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often the installed copy asks which release is the latest: the longest a mandatory release
+/// takes to arrive.
+pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How a release's `SHA256SUMS.txt` names the version every older copy must update from, followed
+/// by that version (`scripts/release.ps1 -Mandatory`). Zeros stand where a hash would be, so copies
+/// that predate it still read the list.
+pub const MINIMUM_LINE: &str = "0000000000000000000000000000000000000000000000000000000000000000 *minimum-version ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u16, pub u16, pub u16);
@@ -166,6 +174,16 @@ pub fn signed_hash(sums: &str, name: &str) -> Option<String> {
         }
     }
     hit
+}
+
+/// The minimum version a signed list names, if any. Several, or one that isn't a version, name none.
+pub fn signed_minimum(sums: &str) -> Option<Version> {
+    let mut named = sums.lines().filter_map(|l| l.trim_end_matches('\r').strip_prefix(MINIMUM_LINE));
+    let first = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    Version::parse(first)
 }
 
 fn base64(text: &str) -> Option<Vec<u8>> {
@@ -442,15 +460,6 @@ pub fn latest_version() -> Result<Option<Version>, String> {
     }
 }
 
-/// A release newer than `after`, ready to download: None when there isn't one. Reads the API only
-/// when github.com says there is something newer.
-pub fn newer_than(after: Version) -> Result<Option<Release>, String> {
-    match latest_version()? {
-        Some(v) if v > after => check(after),
-        _ => Ok(None),
-    }
-}
-
 /// Asks GitHub for the latest release. Ok(None) when there is nothing newer to install.
 pub fn check(after: Version) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
@@ -475,17 +484,24 @@ fn fetch(asset: &Asset) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Downloads the release's executable and returns it once it matches the signed checksum list
-/// and GitHub's digest.
-pub fn download(release: &Release) -> Result<Vec<u8>, String> {
-    let unverified = || "The update couldn't be verified, so it wasn't installed.".to_string();
+fn unverified() -> String {
+    "The update couldn't be verified, so it wasn't installed.".to_string()
+}
+
+/// The release's `SHA256SUMS.txt`, once its signature matches a trusted key.
+pub fn signed_sums(release: &Release) -> Result<String, String> {
     let sums = fetch(&release.sums)?;
     let signature = String::from_utf8(fetch(&release.signature)?).map_err(|_| unverified())?;
     if !trusted_keys().iter().any(|k| verify_signature(&sums, &signature, k)) {
         return Err(unverified());
     }
-    let listed =
-        signed_hash(std::str::from_utf8(&sums).map_err(|_| unverified())?, &release.exe.name).ok_or_else(unverified)?;
+    String::from_utf8(sums).map_err(|_| unverified())
+}
+
+/// Downloads the release's executable and returns it once it matches `sums` (from `signed_sums`)
+/// and GitHub's digest.
+pub fn download(release: &Release, sums: &str) -> Result<Vec<u8>, String> {
+    let listed = signed_hash(sums, &release.exe.name).ok_or_else(unverified)?;
     if release.exe.sha256.as_deref() != Some(listed.as_str()) {
         return Err(unverified());
     }

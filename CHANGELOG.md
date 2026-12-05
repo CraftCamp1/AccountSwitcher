@@ -4,6 +4,11 @@ What changed in each version of AccountSwitcher, newest first.
 
 ## [Unreleased]
 
+### Changed
+
+- AccountSwitcher no longer moves you to every new version by itself. Only an important update installs in the
+  background (within about 10 minutes of its release); for anything else, click the version in Settings to update.
+
 ## [0.1.3] - 2026-12-05
 
 ### Changed

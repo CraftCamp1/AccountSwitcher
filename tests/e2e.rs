@@ -890,12 +890,16 @@ fn build_as(v: Version) -> Vec<u8> {
     exe
 }
 
-/// A release feed in `dir`, as GitHub would describe it, signed by `key`.
-fn publish(dir: &Path, v: Version, exe: &[u8], key: &Key) {
+/// A release feed in `dir`, as GitHub would describe it, signed by `key`. `minimum`: the version
+/// its signed list says every older copy must update from (release.ps1 -Mandatory sets it to `v`).
+fn publish(dir: &Path, v: Version, exe: &[u8], key: &Key, minimum: Option<Version>) {
     std::fs::create_dir_all(dir).unwrap();
     let name = update::exe_name(v);
     let hash = update::hex(&update::sha256(exe).unwrap());
-    let sums = format!("{hash} *{name}\n");
+    let mut sums = format!("{hash} *{name}\n");
+    if let Some(m) = minimum {
+        sums += &format!("{}{m}\n", update::MINIMUM_LINE);
+    }
     let sig = key.sign(sums.as_bytes()) + "\n";
     std::fs::write(dir.join(&name), exe).unwrap();
     std::fs::write(dir.join("SHA256SUMS.txt"), &sums).unwrap();
@@ -945,7 +949,7 @@ fn restarted(h: &mut Harness, exe: &Path, pid: u32) -> Option<u32> {
 }
 
 #[test]
-fn updates_itself_in_the_background_soon_after_a_release() {
+fn installs_a_mandatory_release_in_the_background_soon_after_it_is_published() {
     let mut h = Harness::new("update");
     let key = Key::new();
     let exe = installed(&mut h, &key);
@@ -953,11 +957,12 @@ fn updates_itself_in_the_background_soon_after_a_release() {
     let pid = child.pid;
     h.app = Some(child);
     assert!(wait(20, || h.window(pid, "AccountSwitcherPanel").is_some()));
-    // Nothing released yet; then a release appears while the app runs, with nobody touching it.
+    // Nothing released yet; then a mandatory release appears while the app runs, with nobody
+    // touching it.
     std::thread::sleep(Duration::from_secs(2));
     let new = next(Version::current());
     let build = build_as(new);
-    publish(&h.root.join("feed"), new, &build, &key);
+    publish(&h.root.join("feed"), new, &build, &key, Some(new));
     assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "the old copy didn't make way");
     let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
     assert_eq!(update::file_version(&exe), Some(new));
@@ -974,7 +979,7 @@ fn waits_until_the_panel_is_closed_to_restart_into_an_update() {
     let key = Key::new();
     let exe = installed(&mut h, &key);
     let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key);
+    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(new));
     let child = h.spawn(&exe, &["--open"]);
     let pid = child.pid;
     h.app = Some(child);
@@ -990,12 +995,40 @@ fn waits_until_the_panel_is_closed_to_restart_into_an_update() {
 }
 
 #[test]
+fn a_release_that_isnt_mandatory_is_installed_only_when_asked() {
+    let mut h = Harness::new("optional");
+    let key = Key::new();
+    let exe = installed(&mut h, &key);
+    // The newest mandatory version is the one already running, as when release.ps1 carries the
+    // previous minimum over to a release made without -Mandatory.
+    let new = next(Version::current());
+    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(Version::current()));
+    let before = std::fs::read(&exe).unwrap();
+    let child = h.spawn(&exe, &["--settings"]);
+    let pid = child.pid;
+    h.app = Some(child);
+    assert!(wait(20, || h.panel_open()));
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(std::fs::read(&exe).unwrap(), before, "a release that isn't mandatory installed itself");
+    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app restarted");
+    // Clicking the version installs it.
+    let check = format!("Version {}. Check for updates", Version::current());
+    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
+    h.press(&check);
+    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "asking didn't install it");
+    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
+    assert_eq!(update::file_version(&exe), Some(new));
+    assert!(h.quit_copy(restarted));
+}
+
+#[test]
 fn refuses_an_update_signed_by_another_key() {
     let mut h = Harness::new("badsig");
     let key = Key::new();
     let exe = installed(&mut h, &key);
+    // Even one that says it is mandatory.
     let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &Key::new());
+    publish(&h.root.join("feed"), new, &build_as(new), &Key::new(), Some(new));
     let before = std::fs::read(&exe).unwrap();
     let child = h.spawn(&exe, &["--settings"]);
     h.app = Some(child);
@@ -1016,7 +1049,7 @@ fn says_when_it_is_up_to_date() {
     let mut h = Harness::new("current");
     let key = Key::new();
     let exe = installed(&mut h, &key);
-    publish(&h.root.join("feed"), Version::current(), &std::fs::read(APP).unwrap(), &key);
+    publish(&h.root.join("feed"), Version::current(), &std::fs::read(APP).unwrap(), &key, None);
     let child = h.spawn(&exe, &["--settings"]);
     h.app = Some(child);
     assert!(wait(20, || h.panel_open()));

@@ -78,8 +78,17 @@ struct Switched {
 /// What a worker thread finished.
 enum Done {
     Switched(Switched),
-    /// An update check: the version now in place on disk, if it installed one.
-    Update(Result<Option<update::Version>, String>),
+    Update(Result<Found, String>),
+}
+
+/// What an update check found.
+enum Found {
+    /// Nothing newer (or only a release already seen and not required).
+    Nothing,
+    /// A newer release this copy isn't required to install; only asking installs it.
+    Optional(update::Version),
+    /// A release now in place on disk.
+    Installed(update::Version),
 }
 
 /// Results from worker threads, waiting for the main window. The window message only says to look
@@ -203,6 +212,9 @@ pub struct App {
     update_asked: bool,
     /// The version swapped in on disk, waiting to restart into.
     updated_to: Option<update::Version>,
+    /// The latest release, once a background check has found this copy isn't required to install
+    /// it; later background checks then skip reading it again.
+    not_required: Option<update::Version>,
     // The window's own motion (flyout.rs).
     /// Where the window is heading: the content's full size beside the tray icon.
     target: RECT,
@@ -316,8 +328,8 @@ fn updates_offered() -> bool {
     install::enabled() && install::is_installed()
 }
 
-/// How often the installed copy looks for a new release, and how soon it restarts into one once
-/// nobody is using it (milliseconds). Test profiles check every second.
+/// How often the installed copy looks for a new release (milliseconds). Test profiles look every
+/// second.
 fn check_every() -> u32 {
     if profile::name().is_some() {
         1000
@@ -327,8 +339,11 @@ fn check_every() -> u32 {
 }
 const RESTART_POLL: u32 = 2000;
 
-/// Looks for a newer release and, when there is one, downloads, verifies and swaps it in, all on
-/// a worker thread. `asked`: the user clicked the version in Settings, which shows how it went.
+/// Looks for a newer release on a worker thread and, when this copy should take it, downloads,
+/// verifies and swaps it in. `asked`: the user clicked the version in Settings, which installs any
+/// newer release and shows how it went. Otherwise (the regular background check) only a release
+/// whose signed list sets a minimum version above this one is installed: nobody is moved to a new
+/// version until the maintainer makes it mandatory.
 fn start_update(app: &mut App, asked: bool) {
     if app.ui.updates == Updates::Off {
         return;
@@ -345,25 +360,38 @@ fn start_update(app: &mut App, asked: bool) {
     }
     app.updating = true;
     let after = app.updated_to.unwrap_or_else(update::Version::current);
+    let skip = if asked { None } else { app.not_required };
     let main = app.main.0 as usize;
     std::thread::spawn(move || {
-        let result = update::newer_than(after).and_then(|found| match found {
-            None => Ok(None),
-            Some(release) => update::download(&release)
-                .and_then(|bytes| update::replace(&exe, &bytes, release.version))
-                .map(|()| Some(release.version)),
-        });
+        let result = (|| {
+            // github.com says which release is latest; the API is read only for one not seen yet.
+            if !update::latest_version()?.is_some_and(|v| v > after && Some(v) != skip) {
+                return Ok(Found::Nothing);
+            }
+            let Some(release) = update::check(after)? else { return Ok(Found::Nothing) };
+            let sums = update::signed_sums(&release)?;
+            if !asked && !update::signed_minimum(&sums).is_some_and(|m| after < m) {
+                return Ok(Found::Optional(release.version));
+            }
+            let bytes = update::download(&release, &sums)?;
+            update::replace(&exe, &bytes, release.version)?;
+            Ok(Found::Installed(release.version))
+        })();
         deliver(main, Done::Update(result));
     });
 }
 
-fn on_update(app: &mut App, result: Result<Option<update::Version>, String>) {
+fn on_update(app: &mut App, result: Result<Found, String>) {
     app.updating = false;
     let asked = std::mem::take(&mut app.update_asked);
     match result {
         Ok(found) => {
-            if found.is_some() {
-                app.updated_to = found;
+            match found {
+                Found::Installed(v) => app.updated_to = Some(v),
+                // The click came while a background check was running: check again, as asked.
+                Found::Optional(_) if asked => return start_update(app, true),
+                Found::Optional(v) => app.not_required = Some(v),
+                Found::Nothing => {}
             }
             if app.updated_to.is_some() {
                 // Asked for: restart now, back into Settings' panel. Otherwise once nobody is using it.
@@ -1084,6 +1112,7 @@ fn main() {
             updating: false,
             update_asked: false,
             updated_to: None,
+            not_required: None,
             target: RECT::default(),
             target_scale: 1.0,
             grow_up: true,

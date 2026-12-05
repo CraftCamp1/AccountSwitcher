@@ -1,5 +1,10 @@
 # Builds, signs and publishes a release from this PC, from a clean `main` that matches GitHub's:
-#   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -NotesFile notes.md [-DryRun]
+#   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -NotesFile notes.md [-Mandatory] [-DryRun]
+#
+# Installed copies install a release by themselves only when they are older than the minimum
+# version its signed SHA256SUMS.txt names; anyone can still install it from Settings. -Mandatory
+# makes this version the minimum. Otherwise the previous tag's minimum carries over (it is kept in
+# each tag's message, "minimum-version: X"), so a copy that missed a mandatory release still gets it.
 #
 # The version is Cargo.toml's. The script runs the tests, builds the release, writes
 # SHA256SUMS.txt, signs it with the release key and checks that copies of the previous release
@@ -18,6 +23,7 @@
 param(
     [string]$NotesFile,
     [string]$KeyFile = (Join-Path $env:USERPROFILE '.accountswitcher\release-key.wbk'),
+    [switch]$Mandatory,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -100,6 +106,15 @@ if ($previousTag) {
 } else {
     $previousTag = 'this version'; $previousKeys = $keys
 }
+# The minimum version installed copies must reach: this one when mandatory, else the previous tag's.
+$minimum = $null
+if ($Mandatory) {
+    $minimum = $version
+} elseif ($previousTag -ne 'this version') {
+    $message = (Invoke-Git tag --list $previousTag --format='%(contents)') -join "`n"
+    $found = [regex]::Match($message, '(?m)^minimum-version: ((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*))$')
+    if ($found.Success) { $minimum = $found.Groups[1].Value }
+}
 $password = Get-KeyPassword
 $private = Unprotect-ReleaseKey ([IO.File]::ReadAllBytes($KeyFile)) $password
 Write-Host "Version $version, release key unlocked."
@@ -126,7 +141,14 @@ if ($built -ne $version) { throw "The build says version $built, not $version." 
 Step 'Writing and signing SHA256SUMS.txt'
 $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
 $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
-$sums = (New-Object Text.UTF8Encoding($false)).GetBytes("$hash *$exeName`n")
+$list = "$hash *$exeName`n"
+if ($minimum) {
+    # Must match update::MINIMUM_LINE in src\update.rs.
+    $line = [regex]::Match((Get-Content -Raw src\update.rs), 'MINIMUM_LINE: &str = "([0-9]{64} \*minimum-version )"')
+    if (-not $line.Success) { throw 'No MINIMUM_LINE found in src\update.rs.' }
+    $list += "$($line.Groups[1].Value)$minimum`n"
+}
+$sums = (New-Object Text.UTF8Encoding($false)).GetBytes($list)
 [IO.File]::WriteAllBytes($sumsPath, $sums)
 $key = [Security.Cryptography.CngKey]::Import($private, [Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
 [Array]::Clear($private, 0, $private.Length)
@@ -141,6 +163,8 @@ $handover = -not ($keys | Where-Object { Test-Signature $sums $signature $_ })
 $sigPath = Join-Path $dist 'SHA256SUMS.txt.sig'
 [IO.File]::WriteAllText($sigPath, [Convert]::ToBase64String($signature) + "`n", (New-Object Text.UTF8Encoding($false)))
 Write-Host "  $hash  $exeName"
+if ($minimum) { Write-Host "  minimum version ${minimum}: older installed copies install this release by themselves" }
+else { Write-Host '  no minimum version: installed copies install this release only from Settings' }
 Write-Host "  signature accepted by the keys $previousTag trusts"
 if ($handover) {
     Write-Host '  this version trusts a different key: sign the next release with that key' -ForegroundColor Yellow
@@ -155,7 +179,9 @@ if ($DryRun) {
 # ---- Publish ----------------------------------------------------------------------------------
 
 Step "Tagging $tag and publishing the release"
-Invoke-Git tag -a $tag -m "AccountSwitcher $version"
+$tagMessage = "AccountSwitcher $version"
+if ($minimum) { $tagMessage += "`n`nminimum-version: $minimum" }
+Invoke-Git tag -a $tag -m $tagMessage
 Invoke-Git push -q origin $tag
 Invoke-Gh release create $tag $exe $sumsPath $sigPath -R $repo --verify-tag --title "AccountSwitcher $version" --notes-file $NotesFile | Out-Null
 
@@ -170,4 +196,6 @@ foreach ($name in $local.Keys) {
 }
 Write-Host ''
 Write-Host "Released: https://github.com/$repo/releases/tag/$tag"
-Write-Host 'Installed copies offer it at their next daily check, or at once from Settings.'
+if ($minimum -eq $version) { Write-Host 'Mandatory: installed copies install it within 10 minutes.' }
+elseif ($minimum) { Write-Host "Copies older than $minimum install it within 10 minutes; others only from Settings." }
+else { Write-Host 'Installed copies install it only when someone clicks the version in Settings.' }

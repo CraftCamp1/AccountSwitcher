@@ -4,6 +4,13 @@ What changed in each version of AccountSwitcher, newest first.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-05
+
+### Fixed
+
+- Windows could lose a saved account, or keep one you removed, when two copies of AccountSwitcher used the Windows
+  Credential Manager at the same moment. They now take turns.
+
 ## [0.1.4] - 2026-12-05
 
 ### Changed
@@ -50,7 +57,8 @@ What changed in each version of AccountSwitcher, newest first.
 - Settings: theme, accent colour, showing usernames, asking before closing a game, and starting with Windows.
 - The app installs itself, and updates itself when you choose to.
 
-[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.1...v0.1.2

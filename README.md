@@ -15,8 +15,7 @@ League of Legends or Teamfight Tactics for you once you're in.
 
 You need Windows 10 or 11 and the Riot Client.
 
-1. Download **AccountSwitcher-0.1.2.exe** (or the newest version) from the
-   [Releases page](https://github.com/ahizechi/AccountSwitcher/releases/latest).
+1. Download the `.exe` from the [latest release](https://github.com/ahizechi/AccountSwitcher/releases/latest).
 2. Open it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows
    this for apps from small developers that haven't paid for a code-signing certificate.
 3. That's it. AccountSwitcher installs itself, starts, and adds its icon to the taskbar, next to the clock. You can
@@ -45,33 +44,19 @@ Good to know:
 
 ## Updates
 
-AccountSwitcher keeps itself up to date. It looks for a new version every half hour, installs it in the
-background and restarts into it the next time you're not using it, so there's nothing to click. To check right now,
-click the version number at the bottom of Settings.
+AccountSwitcher updates itself in the background. There's nothing to do.
 
-Every update is checked before it's installed: it must come from this project's GitHub page and carry the project's
-digital signature, or AccountSwitcher refuses it.
+## Privacy
 
-## Your passwords and privacy
-
-- **Your passwords stay on your PC.** They're stored in Windows Credential Manager, the same place Windows keeps
-  other saved passwords, and only your Windows account can read them. AccountSwitcher never writes them to a file
-  and only ever types them into the Riot Client's password box.
-- **AccountSwitcher never connects to Riot.** It fills in the Riot Client's sign-in screen on your PC, the way you
-  would, and the Riot Client signs in as normal. Apart from closing a running game when you switch, it leaves your
-  games alone.
-- **Nothing about you is collected.** The only time it goes online is to check GitHub for updates.
-- **It's open source**, so anyone can read exactly what it does.
+Your passwords are kept by Windows on your PC, and AccountSwitcher only ever enters them into the Riot Client. It
+doesn't collect anything about you.
 
 ## Uninstall
 
 1. Open AccountSwitcher, go to **Settings**, turn off **Start with Windows**, then click **Quit**.
 2. Press **Win + R**, paste `%LOCALAPPDATA%\Programs\AccountSwitcher`, press Enter, and delete the folder that opens.
 3. To remove your saved accounts too: open **Credential Manager** from the Start menu, choose **Windows
-   Credentials**, and remove each entry that starts with `AccountSwitcher:`.
-
-A few settings (theme, last account used) stay in the Windows registry under `HKEY_CURRENT_USER\Software\AccountSwitcher`.
-They're harmless, and you can delete that key with Registry Editor if you want them gone.
+   Credentials**, and remove the entries starting with `AccountSwitcher:`.
 
 ## Questions and problems
 

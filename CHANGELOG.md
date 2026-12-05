@@ -6,6 +6,13 @@ All notable changes to AccountSwitcher are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-05
+
+### Changed
+
+- The first release signed with AccountSwitcher's own key. Copies on 0.1.1 install it automatically; a copy on 0.1.0 needs
+  this release downloaded by hand.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
@@ -30,6 +37,7 @@ All notable changes to AccountSwitcher are listed here. The format follows
 - Settings: theme, accent colour, showing usernames, asking before closing a game, and starting with Windows.
 - The app installs itself for the current user and updates from signed GitHub releases when you choose to.
 
-[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ahizechi/AccountSwitcher/releases/tag/v0.1.0

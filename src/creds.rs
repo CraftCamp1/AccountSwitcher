@@ -5,15 +5,50 @@
 //!
 //! Windows hands back the password blob with every credential it returns, including when only
 //! names are wanted. Every blob is wiped before its buffer is freed.
+//!
+//! Credential Manager can lose a write or a delete, or list nothing, when two processes use it
+//! at the same moment. Every call here holds one lock shared by all copies of the app (and the
+//! end-to-end tests, which save through this module), so they never overlap each other.
 
-use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
+use windows::core::{w, HSTRING, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, FILETIME, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE,
     CRED_TYPE_GENERIC,
 };
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 use crate::{accounts, profile};
+
+/// Held around each Credential Manager call. If the lock can't be had within a few seconds the
+/// call goes ahead without it rather than leave the app stuck.
+struct Lock(Option<HANDLE>);
+
+impl Lock {
+    fn take() -> Lock {
+        unsafe {
+            let Ok(h) = CreateMutexW(None, false, w!("Local\\AccountSwitcherCredentials")) else { return Lock(None) };
+            let r = WaitForSingleObject(h, 5_000);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                Lock(Some(h))
+            } else {
+                let _ = CloseHandle(h);
+                Lock(None)
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(h) = self.0 {
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
 
 /// A password in memory. Overwritten with zeros when dropped.
 pub struct Secret(Vec<u16>);
@@ -112,6 +147,7 @@ impl Store {
         let filter = HSTRING::from(format!("{}*", self.prefix));
         let mut count = 0u32;
         let mut items: *mut *mut CREDENTIALW = std::ptr::null_mut();
+        let _lock = Lock::take();
         if unsafe { CredEnumerateW(&filter, None, &mut count, &mut items) }.is_err() {
             return Vec::new();
         }
@@ -141,7 +177,10 @@ impl Store {
             TargetAlias: PWSTR::null(),
             UserName: PWSTR(user.as_mut_ptr()),
         };
-        let r = unsafe { CredWriteW(&cred, 0) };
+        let r = {
+            let _lock = Lock::take();
+            unsafe { CredWriteW(&cred, 0) }
+        };
         wipe(&mut blob);
         r.map_err(|e| format!("Windows couldn't save the account ({}).", e.code()))
     }
@@ -189,6 +228,7 @@ impl Store {
     fn read<R>(&self, nickname: &str, f: impl FnOnce(&CREDENTIALW) -> R) -> Option<R> {
         let target = HSTRING::from(accounts::target_for(&self.prefix, nickname));
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+        let _lock = Lock::take();
         unsafe {
             CredReadW(&target, CRED_TYPE_GENERIC, None, &mut p).ok()?;
             let c = &*p;
@@ -214,6 +254,7 @@ impl Store {
 
     pub fn delete(&self, nickname: &str) -> Result<(), String> {
         let target = HSTRING::from(accounts::target_for(&self.prefix, nickname));
+        let _lock = Lock::take();
         match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
             Ok(()) => Ok(()),
             Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),

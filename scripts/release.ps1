@@ -1,0 +1,154 @@
+# Builds, signs and publishes a release from this PC, from a clean `main` that matches GitHub's:
+#   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -NotesFile notes.md [-DryRun]
+#
+# The version is Cargo.toml's. The script runs the tests, builds the release, writes
+# SHA256SUMS.txt, signs it with the release key and checks the signature against the key built
+# into the app. Then it tags the commit and publishes AccountSwitcher-<version>.exe,
+# SHA256SUMS.txt and SHA256SUMS.txt.sig as a GitHub release, and finally reads the release back
+# the way the app does, without signing in. -DryRun stops before tagging: everything is left in
+# dist\ and nothing is published.
+#
+# The release key is ECDSA P-256. Its private half stays on this PC, encrypted with a password:
+#   "WBK1" | salt (16) | IV (16) | HMAC-SHA256 (32) | AES-256-CBC ciphertext
+# with both keys derived from the password by PBKDF2-SHA256 (600,000 rounds). The password is read
+# from `<key>.dpapi` (saved for this Windows account) when present, or asked for.
+param(
+    [string]$NotesFile,
+    [string]$KeyFile = (Join-Path $env:USERPROFILE '.wirelessbattery\release-key.wbk'),
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+Set-Location $root
+$repo = 'ahizechi/AccountSwitcher'
+
+function Step([string]$text) { Write-Host ''; Write-Host "== $text" }
+function Invoke-Git { $out = & git.exe -C $root @args; if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed" }; $out }
+function Invoke-Gh { $out = & gh.exe @args; if ($LASTEXITCODE -ne 0) { throw "gh $($args -join ' ') failed" }; $out }
+
+function Get-KeyPassword {
+    $saved = "$KeyFile.dpapi"
+    if (Test-Path -LiteralPath $saved -PathType Leaf) {
+        return ConvertTo-SecureString ([IO.File]::ReadAllText($saved).Trim())
+    }
+    return Read-Host 'Release key password' -AsSecureString
+}
+
+function Unprotect-ReleaseKey([byte[]]$File, [Security.SecureString]$Password) {
+    if ($File.Length -lt 84 -or [Text.Encoding]::ASCII.GetString($File, 0, 4) -ne 'WBK1') {
+        throw 'This is not a release key file.'
+    }
+    $salt = $File[4..19]; $iv = $File[20..35]; $mac = $File[36..67]; $cipher = [byte[]]$File[68..($File.Length - 1)]
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
+    try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+    $kdf = New-Object Security.Cryptography.Rfc2898DeriveBytes($plain, [byte[]]$salt, 600000,
+        [Security.Cryptography.HashAlgorithmName]::SHA256)
+    $plain = $null
+    try { $keys = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
+    $hmac = New-Object Security.Cryptography.HMACSHA256(, [byte[]]$keys[32..63])
+    $expected = $hmac.ComputeHash([byte[]]([Text.Encoding]::ASCII.GetBytes('WBK1') + $salt + $iv + $cipher))
+    $diff = 0
+    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($expected[$i] -bxor $mac[$i]) }
+    if ($diff -ne 0) { throw 'Wrong password, or the key file is damaged.' }
+    $aes = [Security.Cryptography.Aes]::Create()
+    $aes.Key = [byte[]]$keys[0..31]; $aes.IV = [byte[]]$iv
+    try { , $aes.CreateDecryptor().TransformFinalBlock($cipher, 0, $cipher.Length) }
+    finally { $aes.Dispose(); [Array]::Clear($keys, 0, $keys.Length) }
+}
+
+function Test-Signature([byte[]]$Data, [byte[]]$Signature, [string]$PublicKey) {
+    $public = [Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($PublicKey),
+        [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+    $ecdsa = New-Object Security.Cryptography.ECDsaCng($public)
+    $ecdsa.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+    try { $ecdsa.VerifyData($Data, $Signature) } finally { $ecdsa.Dispose(); $public.Dispose() }
+}
+
+# ---- Checks before anything is built ----------------------------------------------------------
+
+$version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Cargo.toml's version '$version' isn't MAJOR.MINOR.PATCH." }
+$tag = "v$version"
+$exeName = "AccountSwitcher-$version.exe"
+if (-not (Test-Path -LiteralPath $KeyFile)) { throw "No release key at $KeyFile." }
+if (-not $DryRun -and -not $NotesFile) { throw 'Give the release notes with -NotesFile.' }
+if ($NotesFile -and -not (Test-Path -LiteralPath $NotesFile)) { throw "Notes file not found: $NotesFile" }
+$keys = [regex]::Matches((Get-Content -Raw src\update.rs), '"(RUNTMSAA[A-Za-z0-9+/=]{80,})"') | ForEach-Object { $_.Groups[1].Value }
+if (-not $keys) { throw 'No release key found in src\update.rs.' }
+
+Step "Checking that $tag can be released"
+if ((Invoke-Git branch --show-current) -ne 'main') { throw 'Switch to main first.' }
+if (Invoke-Git status --porcelain) { throw 'Uncommitted changes: commit them first.' }
+if (-not $DryRun) {
+    Invoke-Git fetch -q origin --tags
+    if ((Invoke-Git rev-parse HEAD) -ne (Invoke-Git rev-parse origin/main)) { throw 'Local main differs from GitHub main: push or pull first.' }
+    if (Invoke-Git tag --list $tag) { throw "Tag $tag already exists." }
+}
+$password = Get-KeyPassword
+$private = Unprotect-ReleaseKey ([IO.File]::ReadAllBytes($KeyFile)) $password
+Write-Host "Version $version, release key unlocked."
+
+# ---- Build, list and sign ---------------------------------------------------------------------
+
+Step 'Running the tests'
+. .\scripts\env.ps1
+cargo test --quiet
+if ($LASTEXITCODE -ne 0) { throw 'The tests failed.' }
+
+Step 'Building the release'
+cargo build --release --bin accountswitcher
+if ($LASTEXITCODE -ne 0) { throw 'The release build failed.' }
+$dist = Join-Path $root 'dist'
+if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+New-Item -ItemType Directory -Path $dist | Out-Null
+$exe = Join-Path $dist $exeName
+Copy-Item target\release\accountswitcher.exe $exe
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+$built = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+if ($built -ne $version) { throw "The build says version $built, not $version." }
+
+Step 'Writing and signing SHA256SUMS.txt'
+$hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
+$sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+$sums = (New-Object Text.UTF8Encoding($false)).GetBytes("$hash *$exeName`n")
+[IO.File]::WriteAllBytes($sumsPath, $sums)
+$key = [Security.Cryptography.CngKey]::Import($private, [Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
+[Array]::Clear($private, 0, $private.Length)
+$ecdsa = New-Object Security.Cryptography.ECDsaCng($key)
+$ecdsa.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+$signature = $ecdsa.SignData($sums)  # IEEE P1363 (r || s), what BCryptVerifySignature takes
+$ecdsa.Dispose(); $key.Dispose()
+if (-not ($keys | Where-Object { Test-Signature $sums $signature $_ })) {
+    throw 'The signature does not match the key built into the app. Nothing was published.'
+}
+$sigPath = Join-Path $dist 'SHA256SUMS.txt.sig'
+[IO.File]::WriteAllText($sigPath, [Convert]::ToBase64String($signature) + "`n", (New-Object Text.UTF8Encoding($false)))
+Write-Host "  $hash  $exeName"
+Write-Host '  signature verified against the key in src\update.rs'
+
+if ($DryRun) {
+    Write-Host ''
+    Write-Host "Dry run: the release is in $dist. Nothing was tagged or published."
+    return
+}
+
+# ---- Publish ----------------------------------------------------------------------------------
+
+Step "Tagging $tag and publishing the release"
+Invoke-Git tag -a $tag -m "AccountSwitcher $version"
+Invoke-Git push -q origin $tag
+Invoke-Gh release create $tag $exe $sumsPath $sigPath -R $repo --verify-tag --title "AccountSwitcher $version" --notes-file $NotesFile | Out-Null
+
+Step 'Reading the release back as the app does (no sign-in)'
+$latest = Invoke-RestMethod -UseBasicParsing -Headers @{ Accept = 'application/vnd.github+json' } "https://api.github.com/repos/$repo/releases/latest"
+if ($latest.tag_name -ne $tag -or $latest.draft -or $latest.prerelease) { throw "GitHub's latest release is $($latest.tag_name), not $tag." }
+$local = @{ $exeName = $hash; 'SHA256SUMS.txt' = (Get-FileHash $sumsPath -Algorithm SHA256).Hash.ToLower(); 'SHA256SUMS.txt.sig' = (Get-FileHash $sigPath -Algorithm SHA256).Hash.ToLower() }
+foreach ($name in $local.Keys) {
+    $asset = @($latest.assets | Where-Object name -eq $name)
+    if ($asset.Count -ne 1 -or $asset[0].digest -ne "sha256:$($local[$name])") { throw "GitHub's $name doesn't match the local file." }
+    Write-Host "  OK  $name"
+}
+Write-Host ''
+Write-Host "Released: https://github.com/$repo/releases/tag/$tag"
+Write-Host 'Installed copies offer it at their next daily check, or at once from Settings.'

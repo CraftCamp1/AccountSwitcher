@@ -22,7 +22,9 @@ mod theme;
 mod tray;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use accountswitcher::creds::Store;
@@ -32,7 +34,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::Gdi::{SetBkColor, SetTextColor, ValidateRect, HDC, HFONT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
@@ -52,14 +54,13 @@ use panel::{Act, Ui, Updates, View, ACCENTS, APPEARANCES};
 use tray::{NIN_KEYSELECT, WM_TRAY};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_SWITCHED: u32 = WM_APP + 2;
+/// A worker thread finished: its result waits in `DONE`.
+const WM_DONE: u32 = WM_APP + 2;
 const WM_SHOW_PANEL: u32 = WM_APP + 3;
 /// Posted after a change so accessibility clients hear about it once the state is settled.
 pub const WM_ACCESS_NOTIFY: u32 = WM_APP + 6;
 /// Asks the app to quit, as Quit does: from a newer copy installing itself over this one.
 const WM_QUIT_APP: u32 = WM_APP + 7;
-/// An update check or install finished on its worker thread.
-const WM_UPDATE: u32 = WM_APP + 8;
 
 const MAIN_CLASS: PCWSTR = w!("AccountSwitcherTray");
 const PANEL_CLASS: PCWSTR = w!("AccountSwitcherPanel");
@@ -77,6 +78,16 @@ enum UpdateDone {
     Checked { manual: bool, result: Box<Result<Option<update::Release>, String>> },
     Installed(Result<PathBuf, String>),
 }
+
+/// What a worker thread finished.
+enum Done {
+    Switched(Switched),
+    Update(UpdateDone),
+}
+
+/// Results from worker threads, waiting for the main window. The window message only says to look
+/// here: it carries nothing, so a message posted by another program can't hand the app a pointer.
+static DONE: Mutex<VecDeque<Done>> = Mutex::new(VecDeque::new());
 
 /// Something Windows must do once the app state is released.
 pub enum Fx {
@@ -232,12 +243,11 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     Some(r)
 }
 
-fn post<T>(main: usize, msg: u32, value: T) {
-    let p = Box::into_raw(Box::new(value));
+/// Hands a worker thread's result to the main window.
+fn deliver(main: usize, done: Done) {
+    DONE.lock().unwrap_or_else(PoisonError::into_inner).push_back(done);
     unsafe {
-        if PostMessageW(Some(HWND(main as *mut _)), msg, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
+        let _ = PostMessageW(Some(HWND(main as *mut _)), WM_DONE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -259,7 +269,7 @@ fn start_switch(app: &mut App, nickname: String) {
             CoUninitialize();
             r
         };
-        post(main, WM_SWITCHED, Switched { nickname, result });
+        deliver(main, Done::Switched(Switched { nickname, result }));
     });
 }
 
@@ -315,7 +325,7 @@ fn start_check(app: &mut App, manual: bool) {
     }
     let main = app.main.0 as usize;
     std::thread::spawn(move || {
-        post(main, WM_UPDATE, UpdateDone::Checked { manual, result: Box::new(update::check()) })
+        deliver(main, Done::Update(UpdateDone::Checked { manual, result: Box::new(update::check()) }))
     });
     flyout::refresh(app);
 }
@@ -331,7 +341,7 @@ fn start_install(app: &mut App) {
     std::thread::spawn(move || {
         let result =
             update::download(&release).and_then(|bytes| update::replace(&exe, &bytes, release.version)).map(|()| exe);
-        post(main, WM_UPDATE, UpdateDone::Installed(result));
+        deliver(main, Done::Update(UpdateDone::Installed(result)));
     });
     flyout::refresh(app);
 }
@@ -523,14 +533,15 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 with(flyout::show);
                 LRESULT(0)
             }
-            WM_SWITCHED => {
-                let done = Box::from_raw(lparam.0 as *mut Switched);
-                with(|a| on_switched(a, *done));
-                LRESULT(0)
-            }
-            WM_UPDATE => {
-                let done = Box::from_raw(lparam.0 as *mut UpdateDone);
-                with(|a| on_update(a, *done));
+            WM_DONE => {
+                loop {
+                    let next = DONE.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+                    match next {
+                        Some(Done::Switched(done)) => with(|a| on_switched(a, done)),
+                        Some(Done::Update(done)) => with(|a| on_update(a, done)),
+                        None => break,
+                    };
+                }
                 LRESULT(0)
             }
             WM_QUIT_APP => {
@@ -907,6 +918,11 @@ fn install_self() -> bool {
 }
 
 fn main() {
+    // DLLs loaded while running come from System32 only (the linker flag in build.rs covers the
+    // ones loaded at start).
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     let args: Vec<String> = std::env::args().collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     #[cfg(debug_assertions)]

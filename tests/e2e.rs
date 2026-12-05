@@ -661,6 +661,26 @@ fn switching_signs_in_with_the_saved_account() {
 }
 
 #[test]
+fn messages_from_other_programs_carry_nothing_the_app_trusts() {
+    let mut h = Harness::new("forged");
+    h.add_account("Daily", "sample-daily", "made-up-1");
+    h.launch(&["--open"]);
+    // The messages worker threads use to report back, with made-up payloads.
+    unsafe {
+        let main = h.window(h.pid(), "AccountSwitcherTray").unwrap();
+        for msg in [WM_APP + 2, WM_APP + 8] {
+            PostMessageW(Some(main), msg, WPARAM(0), LPARAM(0x10)).unwrap();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app ended");
+    // A real switch still reports back.
+    h.press("Sign in to Daily");
+    assert!(wait(60, || !h.record("signin.txt").is_empty()), "nothing was submitted");
+    assert!(wait(10, || h.setting("LastAccount").as_deref() == Some("Daily")));
+}
+
+#[test]
 fn switching_closes_a_running_game_without_asking() {
     let mut h = Harness::new("close");
     h.add_account("Daily", "sample-daily", "made-up-1");
@@ -982,6 +1002,10 @@ fn a_downloaded_copy_installs_itself() {
     let mut h = Harness::new("selfinstall");
     let download = h.root.join(r"Downloads\AccountSwitcher-download.exe");
     copy(APP, &download);
+    // Files in the download folder named like DLLs the app uses are never loaded.
+    for dll in ["version.dll", "winhttp.dll", "dwrite.dll", "propsys.dll", "VCRUNTIME140.dll"] {
+        std::fs::write(download.with_file_name(dll), b"not a DLL").unwrap();
+    }
     let dir = h.root.join("install");
     h.set_env("ACCOUNTSWITCHER_INSTALL_DIR", &dir.display().to_string());
     let first = h.spawn(&download, &[]);

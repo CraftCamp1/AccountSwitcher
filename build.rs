@@ -8,6 +8,8 @@ fn main() {
     for f in ["res/accountswitcher.rc", "res/accountswitcher.ico", "res/app.manifest", "Cargo.toml"] {
         println!("cargo:rerun-if-changed={f}");
     }
+    // The DLLs the app links to load from System32 only, never from the folder it was downloaded to.
+    println!("cargo:rustc-link-arg-bin=accountswitcher=/DEPENDENTLOADFLAG:0x800");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let parts: Vec<u16> = version.split('.').map(|p| p.parse().expect("MAJOR.MINOR.PATCH")).collect();

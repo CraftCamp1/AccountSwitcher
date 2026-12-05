@@ -1,30 +1,36 @@
 # Changelog
 
-All notable changes to AccountSwitcher are listed here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/).
+What changed in each version of AccountSwitcher, newest first.
 
 ## [Unreleased]
+
+## [0.1.3] - 2026-12-05
+
+### Changed
+
+- AccountSwitcher now updates itself. It looks for a new version every half hour, installs it in the background and
+  restarts into it when you're not using it. The **Update to …** button is gone; clicking the version in Settings
+  still checks straight away. If you're on 0.1.2, install this one from Settings as before; later updates arrive
+  by themselves.
+- Simpler instructions on the download page.
 
 ## [0.1.2] - 2026-12-05
 
 ### Changed
 
-- The first release signed with AccountSwitcher's own key. Copies on 0.1.1 install it automatically; a copy on 0.1.0 needs
-  this release downloaded by hand.
+- Updates are now signed with AccountSwitcher's own key. If you're on 0.1.1, this update installs as usual; if you're
+  still on 0.1.0, download this version from the Releases page.
 
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
 
-- The app now starts on PCs without the Microsoft Visual C++ Redistributable.
+- The app now starts on PCs that don't have Microsoft's Visual C++ runtime installed.
 
 ### Security
 
-- The app no longer loads DLLs from the folder it was downloaded to, only from Windows' own folder.
-- Messages other programs send to the app's window can no longer make it read or free memory.
-- Updates are now signed with a key used only for AccountSwitcher. This release is the last one signed with the
-  previous key, so a copy still on 0.1.0 after the next release comes out needs that release downloaded by hand.
+- Files sitting next to the downloaded app, such as in your Downloads folder, can no longer be loaded by it.
+- Other programs can no longer crash the app by sending it fake messages.
 
 ## [0.1.0] - 2026-12-05
 
@@ -35,9 +41,10 @@ All notable changes to AccountSwitcher are listed here. The format follows
 - Open VALORANT, League of Legends or Teamfight Tactics after signing in.
 - Add, edit and remove accounts. Passwords are kept in Windows Credential Manager.
 - Settings: theme, accent colour, showing usernames, asking before closing a game, and starting with Windows.
-- The app installs itself for the current user and updates from signed GitHub releases when you choose to.
+- The app installs itself, and updates itself when you choose to.
 
-[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ahizechi/AccountSwitcher/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ahizechi/AccountSwitcher/releases/tag/v0.1.0

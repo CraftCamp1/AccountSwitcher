@@ -26,16 +26,32 @@ pub struct Running {
 /// process snapshot. A test profile only sees games in its own records, never the user's.
 pub fn running_games() -> Vec<Running> {
     let games = riot::installed_games();
+    let game_dirs: Vec<(&str, Vec<u16>)> =
+        games.iter().map(|g| (g.name.as_str(), procs::normalize_dir(&g.dir))).collect();
     let anywhere = profile::name().is_none();
+    let mut matched_names: Vec<&str> = Vec::new();
+    let matched = procs::scan_with(
+        |_| true,
+        |exe, img| {
+            let hit = img
+                .and_then(|p| game_dirs.iter().find(|(_, d)| procs::wide_inside(p, d)).map(|(n, _)| *n))
+                .or_else(|| {
+                    anywhere
+                        .then(|| {
+                            riot::KNOWN_GAME_EXES.iter().find(|(k, _)| k.eq_ignore_ascii_case(exe)).map(|(_, n)| *n)
+                        })
+                        .flatten()
+                });
+            if let Some(name) = hit {
+                matched_names.push(name);
+                true
+            } else {
+                false
+            }
+        },
+    );
     let mut out: Vec<Running> = Vec::new();
-    for p in procs::scan(|_| true) {
-        let name = match games.iter().find(|g| p.inside(&g.dir)) {
-            Some(g) => g.name.as_str(),
-            None => match riot::KNOWN_GAME_EXES.iter().find(|(exe, _)| anywhere && p.is(&[exe])) {
-                Some((_, name)) => name,
-                None => continue,
-            },
-        };
+    for (p, name) in matched.into_iter().zip(matched_names) {
         match out.iter_mut().find(|r| r.name == name) {
             Some(r) => r.procs.push(p),
             None => out.push(Running { name: name.to_string(), procs: vec![p] }),
@@ -80,7 +96,7 @@ pub fn run(store: &Store, nickname: &str, launch: Option<&str>) -> Result<(), St
     client.spawn().map_err(|e| format!("Couldn't start the Riot Client ({e})."))?;
 
     let ui = Automation::new()?;
-    let windows = || procs::windows_of(&procs::find(riot::CLIENT_UI_EXES, &dir));
+    let windows = || procs::windows_of_exes(riot::CLIENT_UI_EXES, &dir);
     let form = ui.wait_for_form(windows, SIGNIN_TIMEOUT).map_err(|e| match e {
         WaitError::Timeout { window: true } => {
             "The Riot Client didn't show its sign-in screen. If it signed straight in, \

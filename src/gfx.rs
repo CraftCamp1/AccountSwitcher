@@ -1,6 +1,7 @@
 //! Direct2D + DirectWrite drawing helpers, the Geist font and the theme palette.
 //! Also the tray glyph and the GDI copy of Geist for the text boxes.
 
+use std::cell::OnceCell;
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -170,6 +171,10 @@ pub struct Gfx {
     collection: Option<IDWriteFontCollection>,
     family: HSTRING,
     formats: Vec<IDWriteTextFormat>,
+    /// Lazily cached (height, baseline) per Font variant so startup keeps DirectWrite shaping unloaded.
+    line_boxes: [OnceCell<(f32, f32)>; 5],
+    /// Lazily cached ellipsis trimming signs per Font variant, avoiding per-line COM allocs while painting.
+    ellipsis: [OnceCell<Option<IDWriteInlineObject>>; 5],
     /// Round caps for chevrons and check marks.
     round: ID2D1StrokeStyle,
     /// Geist registered with GDI for the native text boxes (None: they use the system font).
@@ -213,7 +218,17 @@ impl Gfx {
                 },
                 None,
             )?;
-            let mut g = Gfx { d2d, dw, collection, family, formats: Vec::new(), round, gdi_geist };
+            let mut g = Gfx {
+                d2d,
+                dw,
+                collection,
+                family,
+                formats: Vec::new(),
+                line_boxes: std::array::from_fn(|_| OnceCell::new()),
+                ellipsis: std::array::from_fn(|_| OnceCell::new()),
+                round,
+                gdi_geist,
+            };
             for f in Font::ALL {
                 let tf = g.make_format(f)?;
                 g.formats.push(tf);
@@ -319,14 +334,22 @@ impl Gfx {
     }
 
     /// Height and baseline (from the line's top) of one line in this font, to put text of two sizes
-    /// on a shared baseline.
+    /// on a shared baseline. Cached lazily per font on first use.
     pub fn line_box(&self, font: Font) -> (f32, f32) {
-        let mut m = [DWRITE_LINE_METRICS::default()];
-        let mut n = 0;
-        match self.layout("Ag", font, 1000.0, 1000.0) {
-            Some(l) if unsafe { l.GetLineMetrics(Some(&mut m), &mut n) }.is_ok() => (m[0].height, m[0].baseline),
-            _ => (0.0, 0.0),
-        }
+        *self.line_boxes[font as usize].get_or_init(|| {
+            let mut m = [DWRITE_LINE_METRICS::default()];
+            let mut n = 0;
+            match self.layout("Ag", font, 1000.0, 1000.0) {
+                Some(l) if unsafe { l.GetLineMetrics(Some(&mut m), &mut n) }.is_ok() => (m[0].height, m[0].baseline),
+                _ => (0.0, 0.0),
+            }
+        })
+    }
+
+    fn ellipsis_sign(&self, font: Font) -> Option<&IDWriteInlineObject> {
+        self.ellipsis[font as usize]
+            .get_or_init(|| unsafe { self.dw.CreateEllipsisTrimmingSign(self.format(font)).ok() })
+            .as_ref()
     }
 
     /// A GDI font of Geist (or the system UI font) `px` pixels tall, for the native text boxes. Grayscale
@@ -634,13 +657,13 @@ impl Paint<'_> {
         let Some(layout) = self.g.layout(s, font, (r.right - r.left).max(1.0), r.bottom - r.top) else { return };
         unsafe {
             let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            if let Ok(sign) = self.g.dw.CreateEllipsisTrimmingSign(self.g.format(font)) {
+            if let Some(sign) = self.g.ellipsis_sign(font) {
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     delimiter: 0,
                     delimiterCount: 0,
                 };
-                let _ = layout.SetTrimming(&trim, &sign);
+                let _ = layout.SetTrimming(&trim, sign);
             }
             let _ = layout.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
